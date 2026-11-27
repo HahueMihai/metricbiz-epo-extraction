@@ -3,18 +3,48 @@ Uses the supplied COMPANY inventory, not all RO applicants.
 """
 from pathlib import Path
 from datetime import datetime, timezone
-import csv, hashlib, json, shutil
+import csv, hashlib, json, time
 import pandas as pd
 from sqlalchemy import func
 from epo.tipdata.patstat import PatstatClient
 from epo.tipdata.patstat.database import models as M
 from IPython.display import display, FileLink
 
-INPUT = Path.home() / 'solicitanti_RO_20261013T085058369954Z' / 'firme_clasificate_COMPANY.csv'
+# Set an explicit Path to pin the inventory used by this sample export.
+# None selects the newest timestamp-named inventory with count_verified status.
+# Standalone sample script for manual execution in TIP.
+INPUT = None
+if INPUT is not None:
+    INPUT = Path(INPUT)
+if INPUT is None:
+    candidates = []
+    for folder in sorted(Path.home().glob('solicitanti_RO_*'), reverse=True):
+        manifest = folder / 'manifest.json'
+        company_csv = folder / 'firme_clasificate_COMPANY.csv'
+        if not manifest.is_file() or not company_csv.is_file():
+            continue
+        try:
+            if json.loads(manifest.read_text(encoding='utf-8')).get('status') == 'count_verified':
+                candidates.append(company_csv)
+        except (OSError, ValueError):
+            continue
+    if not candidates:
+        raise FileNotFoundError('No count_verified applicant inventory found; configure INPUT explicitly.')
+    INPUT = candidates[0]
+print(f'Inventar folosit: {INPUT}', flush=True)
 # Keep this name to resume the same dataset. Change it after a PATSTAT edition change.
-RUN_NAME = 'company_bibliografie_esantion_10_v1'
+RUN_NAME = 'company_bibliografie_esantion_10_standalone_v1'
 PAGE_SIZE = 500
-APP_BATCH = 25
+APP_BATCH = 100
+# Enable for the baseline comparison. False avoids one COUNT query per read.
+VERIFY_COUNTS = True
+# Change this tag and RUN_NAME when changing the PATSTAT edition.
+DATASET_TAG = 'PROD-edition-not-verified'
+QUERY_VERSION = 2
+QUERY_STATS = []
+RUN_STARTED = time.perf_counter()
+PERSON_CACHE = {}
+PERSON_CACHE_LIMIT = 50000
 
 def encode(x):
     if hasattr(x, 'isoformat'): return x.isoformat()
@@ -29,14 +59,14 @@ def atomic_json(path, value):
 if not INPUT.exists():
     raise FileNotFoundError(f'Nu gasesc {INPUT}. Modifica INPUT cu calea CSV-ului COMPANY.')
 inventory = pd.read_csv(INPUT, dtype=str, keep_default_na=False)
-# Deterministic sample: first 10 applicant records ordered by person_id.
+# First 10 COMPANY applicant records, ordered by person_id.
 # PATSTAT records are not guaranteed to be distinct legal companies.
-inventory = inventory.assign(_sort_id=inventory['person_id'].astype('int64')).sort_values('_sort_id').head(10).drop(columns='_sort_id').copy()
+inventory = inventory.assign(_sort_id=inventory['person_id'].astype('int64')).sort_values('_sort_id').drop(columns='_sort_id').head(10).copy()
 ids = sorted(set(int(x) for x in inventory['person_id']))
-print('Cele 10 inregistrari selectate:', flush=True)
-display(inventory[['person_id','person_name','person_ctry_code','psn_sector']])
+print(f'Total selectat: {len(ids)} inregistrari COMPANY. Previzualizare: primele 10.', flush=True)
+display(inventory[['person_id','person_name','person_ctry_code','psn_sector']].head(10))
 if len(ids) != len(inventory): raise ValueError('person_id duplicat in inventar')
-if not inventory['psn_sector'].str.contains(r'\bCOMPANY\b', regex=True).all():
+if not inventory['psn_sector'].str.upper().str.contains(r'\bCOMPANY\b', regex=True).all():
     raise ValueError('Selecteaza fisierul COMPANY, nu inventarul general.')
 OUT = Path.home() / RUN_NAME
 OUT.mkdir(exist_ok=True)
@@ -44,43 +74,49 @@ CACHE = OUT / 'checkpoint'
 CACHE.mkdir(exist_ok=True)
 state_path = OUT / 'manifest.json'
 signature = hashlib.sha256(INPUT.read_bytes() + json.dumps(ids).encode()).hexdigest()
-inventory.to_csv(OUT / 'selectie_10.csv', index=False, encoding='utf-8-sig')
+inventory.to_csv(OUT / 'solicitanti_COMPANY_selectati.csv', index=False, encoding='utf-8-sig')
 state = json.loads(state_path.read_text()) if state_path.exists() else {}
 if state and state.get('input_sha256') != signature:
     raise ValueError('Inventar schimbat: alege alt RUN_NAME.')
-state.update(status='running', input_sha256=signature, input_records=len(ids),
+state.update(scope='first 10 COMPANY records ordered by person_id', query_version=QUERY_VERSION, dataset_tag=DATASET_TAG, verify_counts=VERIFY_COUNTS, input_file=str(INPUT), status='running', input_sha256=signature, input_records=len(ids),
     source='PATSTAT PROD via TIP',
     limits=['Same PATSTAT edition required when resuming; edition is not automatically verified.',
             'COMPANY classification is not a unique-company or current-ownership certification.',
-            'Family publications use DOCDB family, not a guaranteed exact copy of Espacenet Published as.',
+            'Priorities and extended DOCDB-family publications are intentionally excluded.',
             'CPC symbols do not include Espacenet office attribution such as EP/US.',
             'Missing titles/abstracts remain empty; no family abstract substitution or translation.',
             'No full text, PDF, finance or CUI retrieval. No claim of live Espacenet completeness.'])
 atomic_json(state_path,state)
+atomic_json(OUT/'query_timings.json', QUERY_STATS)
 print(f'Selectie: {len(ids)} inregistrari COMPANY. Folder: {OUT}', flush=True)
 print('Conectare PROD...',flush=True)
 client = PatstatClient(env='PROD')
 db = client.orm()
 
 def read(model_name, fields, key, values, applicant_only=False):
-    """Read distinct scalar rows, not ORM entity PKs. Cache only count-checked results."""
+    """Read distinct scalar rows, not ORM entity PKs. Checkpoint filtered results; optional source COUNT, always local consistency checks."""
+    started = time.perf_counter()
     values = sorted(set(int(v) for v in values if int(v)>0))
     if not values: return []
     model = getattr(M,model_name)
     cols = [getattr(model,f) for f in fields]
-    query_id = [model_name,fields,key,values,applicant_only]
+    query_id = [QUERY_VERSION,DATASET_TAG,VERIFY_COUNTS,model_name,fields,key,values,applicant_only]
     cache = CACHE / (hashlib.sha256(json.dumps(query_id).encode()).hexdigest()+'.json')
     if cache.exists():
         saved=json.loads(cache.read_text(encoding='utf-8'))
         if saved['count']!=len(saved['rows']): raise ValueError('Checkpoint invalid')
+        print(f'  CACHE {model_name}: {len(saved["rows"])} randuri', flush=True)
         return saved['rows']
     print(f'  {model_name}: {len(values)} identificatori',flush=True)
     q = db.query(*cols).filter(getattr(model,key).in_(values))
     if applicant_only: q=q.filter(model.applt_seq_nr>0)
     q=q.distinct()
-    data=[];seen=set();offset=0
+    data=[];seen=set();offset=0;calls=0
     while True:
+        page_started = time.perf_counter()
         frame=client.df(q.order_by(*cols).offset(offset).limit(PAGE_SIZE))
+        calls += 1
+        print(f'    pagina: {len(frame)} randuri, {time.perf_counter()-page_started:.2f}s', flush=True)
         if frame.empty:break
         rows=json.loads(frame.to_json(orient='records',date_format='iso'))
         for row in rows:
@@ -89,9 +125,20 @@ def read(model_name, fields, key, values, applicant_only=False):
             seen.add(token)
         data.extend(rows);offset+=len(rows)
         print(f'    {offset} randuri citite',flush=True)
-    count=int(client.df(db.query(func.count().label('n')).select_from(q.order_by(None).subquery())).iloc[0,0])
-    if count!=len(data):raise RuntimeError(f'{model_name}: count mismatch {count} vs {len(data)}')
-    atomic_json(cache,{'count':count,'rows':data})
+        if len(rows) < PAGE_SIZE:
+            break
+    count = None
+    if VERIFY_COUNTS:
+        count_started = time.perf_counter()
+        count=int(client.df(db.query(func.count().label('n')).select_from(q.order_by(None).subquery())).iloc[0,0])
+        calls += 1
+        print(f'    COUNT: {time.perf_counter()-count_started:.2f}s', flush=True)
+        if count!=len(data):raise RuntimeError(f'{model_name}: count mismatch {count} vs {len(data)}')
+    elapsed = time.perf_counter()-started
+    QUERY_STATS.append({'table':model_name,'identifiers':len(values),'rows':len(data),'calls':calls,'seconds':round(elapsed,3)})
+    atomic_json(OUT/'query_timings.json', QUERY_STATS)
+    print(f'  DONE {model_name}: {len(data)} randuri, {calls} apeluri, {elapsed:.2f}s', flush=True)
+    atomic_json(cache,{'count':len(data),'source_count':count,'rows':data})
     return data
 
 def grouped(rows,key):
@@ -100,7 +147,7 @@ def grouped(rows,key):
     return result
 
 def get_apps(values):
-    return read('TLS201_APPLN',['appln_id','appln_auth','appln_nr','appln_kind','appln_filing_date','docdb_family_id'],'appln_id',values)
+    return read('TLS201_APPLN',['appln_id','appln_auth','appln_nr','appln_kind','appln_filing_date'],'appln_id',values)
 
 def compact_app(r):
     return {'appln_id':r['appln_id'],'office':r['appln_auth'],'number':r['appln_nr'],
@@ -113,9 +160,12 @@ def compact_pub(r):
 PUB_FIELDS=['appln_id','pat_publn_id','publn_auth','publn_nr','publn_kind','publn_date']
 try:
     links=[]
+    state['applicants_scanned']=0
     for start in range(0,len(ids),100):
         print(f'Identificare cereri: {min(start+100,len(ids))}/{len(ids)} solicitanti',flush=True)
         links.extend(read('TLS207_PERS_APPLN',['person_id','appln_id'],'person_id',ids[start:start+100],True))
+        state['applicants_scanned']=min(start+100,len(ids))
+        atomic_json(state_path,state)
     app_ids=sorted(set(int(r['appln_id']) for r in links))
     company_links=grouped(links,'appln_id')
     matched={int(r['person_id']) for r in links}
@@ -126,9 +176,9 @@ try:
     state['missing_application_records']=[]
     atomic_json(state_path,state)
     print(f'{len(app_ids)} cereri distincte. Incep bibliografia.',flush=True)
-    # Rebuilt from cached validated queries on each run, avoiding duplicate output rows.
+    # Rebuilt from cached queries on each run, avoiding duplicate output rows.
     with (OUT/'brevete_COMPANY.jsonl').open('w',encoding='utf-8') as jf, (OUT/'brevete_COMPANY.csv').open('w',encoding='utf-8-sig',newline='') as cf:
-        fields=['appln_id','matched_company_person_ids','titles','abstracts','applicants','inventors','ipc','cpc','priorities','application','publications','published_as_docdb_family']
+        fields=['appln_id','matched_company_person_ids','titles','abstracts','applicants','inventors','ipc','cpc','application','publications']
         writer=csv.DictWriter(cf,fieldnames=fields);writer.writeheader()
         for start in range(0,len(app_ids),APP_BATCH):
             selected=app_ids[start:start+APP_BATCH]
@@ -139,24 +189,15 @@ try:
             abstracts=grouped(read('TLS203_APPLN_ABSTR',['appln_id','appln_abstract_lg','appln_abstract'],'appln_id',selected),'appln_id')
             roles=grouped(read('TLS207_PERS_APPLN',['appln_id','person_id','applt_seq_nr','invt_seq_nr'],'appln_id',selected),'appln_id')
             person_ids={int(r['person_id']) for rs in roles.values() for r in rs}
-            persons={}
-            ordered=sorted(person_ids)
+            if len(PERSON_CACHE) >= PERSON_CACHE_LIMIT:
+                PERSON_CACHE.clear()
+            persons=PERSON_CACHE
+            ordered=sorted(person_ids - PERSON_CACHE.keys())
             for pos in range(0,len(ordered),250):
                 for r in read('TLS206_PERSON',['person_id','person_name','person_ctry_code'],'person_id',ordered[pos:pos+250]):persons[int(r['person_id'])]=r
             ipc=grouped(read('TLS209_APPLN_IPC',['appln_id','ipc_class_symbol'],'appln_id',selected),'appln_id')
             cpc=grouped(read('TLS224_APPLN_CPC',['appln_id','cpc_class_symbol'],'appln_id',selected),'appln_id')
-            priorities=grouped(read('TLS204_APPLN_PRIOR',['appln_id','prior_appln_id','prior_appln_seq_nr'],'appln_id',selected),'appln_id')
-            pri_ids={int(r['prior_appln_id']) for rs in priorities.values() for r in rs}
-            pri_apps={int(r['appln_id']):r for r in get_apps(pri_ids)}
             pubs=grouped(read('TLS211_PAT_PUBLN',PUB_FIELDS,'appln_id',selected),'appln_id')
-            families={int(r['docdb_family_id']) for r in apps if r['docdb_family_id'] and int(r['docdb_family_id'])>0}
-            fam_apps=read('TLS201_APPLN',['appln_id','docdb_family_id'],'docdb_family_id',families)
-            app_family={int(r['appln_id']):int(r['docdb_family_id']) for r in fam_apps}
-            fam_pubs={}
-            family_ids=sorted(app_family)
-            for pos in range(0,len(family_ids),250):
-                for r in read('TLS211_PAT_PUBLN',PUB_FIELDS,'appln_id',family_ids[pos:pos+250]):
-                    fam_pubs.setdefault(app_family[int(r['appln_id'])],[]).append(compact_pub(r))
             for a in apps:
                 aid=int(a['appln_id'])
                 def people(role):
@@ -172,15 +213,16 @@ try:
                      'applicants':people('applt_seq_nr'),'inventors':people('invt_seq_nr'),
                      'ipc':[r['ipc_class_symbol'].strip() for r in ipc.get(aid,[])],
                      'cpc':[r['cpc_class_symbol'].strip() for r in cpc.get(aid,[])],
-                     'priorities':[{'sequence':r['prior_appln_seq_nr'],'application':compact_app(pri_apps[int(r['prior_appln_id'])]) if int(r['prior_appln_id']) in pri_apps else {'appln_id':r['prior_appln_id'],'missing':True}} for r in priorities.get(aid,[])],
-                     'application':compact_app(a),'publications':[compact_pub(r) for r in pubs.get(aid,[])],
-                     'published_as_docdb_family':fam_pubs.get(int(a['docdb_family_id'] or 0),[])}
+                     'application':compact_app(a),'publications':[compact_pub(r) for r in pubs.get(aid,[])]}
                 jf.write(json.dumps(row,ensure_ascii=False,default=encode)+'\n')
                 writer.writerow({k:json.dumps(v,ensure_ascii=False,default=encode) if isinstance(v,(list,dict)) else v for k,v in row.items()})
                 state['completed_applications']+=1
                 state['missing_titles']+=not bool(row['titles']);state['missing_abstracts']+=not bool(row['abstracts'])
             jf.flush();cf.flush();atomic_json(state_path,state)
+            print(f"Progres bibliografie: {state['completed_applications']}/{len(app_ids)} cereri salvate; lipsa in TLS201: {len(state['missing_application_records'])}", flush=True)
     state['status']='completed_with_missing_application_records' if state['missing_application_records'] else 'completed_selected_scope'
+    state['elapsed_seconds']=round(time.perf_counter()-RUN_STARTED,3)
+    state['query_calls_this_run']=sum(q['calls'] for q in QUERY_STATS)
     state['finished_utc']=datetime.now(timezone.utc).isoformat()
     state.pop('last_error',None);atomic_json(state_path,state)
 except BaseException as exc:
@@ -192,6 +234,6 @@ else:
     import zipfile
     archive=OUT/'rezultat_COMPANY.zip'
     with zipfile.ZipFile(archive,'w',compression=zipfile.ZIP_DEFLATED,allowZip64=True) as z:
-        for name in ['selectie_10.csv','brevete_COMPANY.csv','brevete_COMPANY.jsonl','manifest.json']:z.write(OUT/name,arcname=name)
+        for name in ['solicitanti_COMPANY_selectati.csv','brevete_COMPANY.csv','brevete_COMPANY.jsonl','manifest.json','query_timings.json']:z.write(OUT/name,arcname=name)
     print('FINALIZAT:',state['completed_applications'],'cereri. Fara rezumat:',state['missing_abstracts'],flush=True)
     display(FileLink(str(archive)))
